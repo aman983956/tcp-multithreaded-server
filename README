@@ -1,0 +1,107 @@
+multithreaded_tcp_server.c
+
+A reasonably-featured TCP server using:
+ 1. epoll (edge-triggered) for event handling (Linux)  
+ 2. a fixed-size pthread thread-pool
+ 3. a synchronized task queue (mutex + condvar)
+
+Behavior: simple echo-server that uppercases received data then sends it back.
+Usage: ./multithreaded_tcp_server <port> <num_threads>
+
+Build: gcc -Wall -Wextra -O2 -pthread multithreaded_tcp_server.c -o server
+
+Notes:
+ 1. The main thread runs epoll and accepts new connections, registering them as non-blocking sockets with EPOLLIN | EPOLLET.
+ 2. When epoll signals activity on a client fd, the main thread packages that fd into a task and wakes worker threads via a condition variable.
+ 3. Workers read until EAGAIN (because we use edge-triggered epoll) and write back what they read. If a socket is closed by the peer, the worker removes it from epoll and closes it.
+ 4. Graceful shutdown via SIGINT (Ctrl-C).
+
+
+To test the server using manually use : telnet 127.0.0.1 8080
+--------------------------------------------------------------------------------------
+
+Q). I was working with this server and I was connecting with multiple terminal windows using telnet and I had created only 1 worker_main() thread & it is working fine so why we need to create more than 1 worker thread.
+
+Ans. 1. You can run this server with 1 worker thread, and it will work.
+     2. But the moment you have multiple clients, limitations appear.
+
+     What happens with 1 worker thread
+     
+     Assume:
+	. epoll detects events from 10 telnet clients
+	. main thread pushes 10 tasks into the queue
+	. only one worker_main() thread exists
+     
+     Execution flow :
+	  worker thread
+		|
+   		|-- handles client A (read + process + send)
+   		|
+		|-- handles client B
+		|
+		|-- handles client C
+		|
+		...
+	Note : All clients are served serially (one after another).
+
+	If one client:
+	  . sends a lot of data
+ 	  . is slow to receive data
+	  . blocks on send() (EAGAIN loops)
+	  . does expensive processing
+	Every other client waits, even though their sockets are ready.	
+
+	So effectively: Your multithreaded server behaves like a single-threaded server.
+	---------------------------------------------------------------------------------
+
+	Why create more than 1 worker thread
+	
+	Worker threads exist to give you parallelism.
+	
+	With multiple workers (say 4)
+		worker-1  --> client A
+		worker-2  --> client B
+		worker-3  --> client C
+		worker-4  --> client D
+
+	Now:
+	  . One slow client does not block others
+	  . CPU cores are used efficiently
+	  . Latency improves
+	  . Throughput increases
+
+	This is especially important when:
+	  . recv() / send() loops are long
+	  . processing is non-trivial (parsing, DB calls, crypto, etc.)
+	  . many clients are active simultaneously
+	-----------------------------------------------------------------------------------
+
+	Why telnet makes it look unnecessary
+	Telnet:
+	  . sends tiny amounts of data
+	  . is interactive and slow (human typing)
+	  . doesn’t stress the server
+	So with telnet:
+	  . worker thread finishes quickly
+	  . queue rarely backs up
+	  . 1 worker appears enough
+
+	But try this:
+	---------------------------------------------------------  
+ 	| for i in {1..500}; do					|
+  	|     (echo "hello"; sleep 5) | telnet localhost 8080 &	|
+	| done							|
+	---------------------------------------------------------	
+	
+	With 1 worker:
+	  . clients are served one-by-one
+	  . some wait several seconds
+	
+	With multiple workers:
+	  . everal clients are handled simultaneously
+
+	
+
+
+
+
